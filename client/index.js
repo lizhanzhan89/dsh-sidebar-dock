@@ -16,6 +16,7 @@ window.__ModuleLoader__.load({
   id: '@local/dsh-sidebar-dock',
   factory(require) {
     const NS = 'dsh-sidebar-dock';
+    const React = require('react');
 
     const en = {
       trigger: 'Panel menu',
@@ -44,29 +45,92 @@ window.__ModuleLoader__.load({
         position: relative;
       }
 
-      /* The panel list lives under .hHd-Xa_scrollArea in newer shells, so use
-         descendant selectors rather than a child combinator off the root. */
+      /* The dock owns the panel display: the shell's native panel list (which
+         lives inside the scrollable region and would scroll away with the
+         session list) stays hidden at all times. Pinned panels render in our
+         own fixed bar instead (see .dsh-sidebar-dock-fixedbar below). */
       [data-dsh-sidebar-dock-root] .hHd-Xa_panelList {
         display: none !important;
       }
 
-      [data-dsh-sidebar-dock-root][data-dsh-sidebar-dock-has-pinned] .hHd-Xa_panelList {
-        display: flex !important;
+      /* Fixed (non-scrolling) bar of pinned panels, placed between the New
+         Session row and the scrollable region so it never moves while the user
+         scrolls the session list. */
+      .dsh-sidebar-dock-fixedbar {
+        flex: none;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        margin: 0 0 6px;
+        padding: 0;
       }
 
-      [data-dsh-sidebar-dock-root] .hHd-Xa_panelList > .hHd-Xa_panelRow,
-      [data-dsh-sidebar-dock-root] .hHd-Xa_panelList > .hHd-Xa_panelEntry,
-      [data-dsh-sidebar-dock-root] .hHd-Xa_panelList > .hHd-Xa_moreAnchor {
+      .dsh-sidebar-dock-fixedbar[hidden] {
         display: none !important;
       }
 
-      [data-dsh-sidebar-dock-root][data-dsh-sidebar-dock-has-pinned] .hHd-Xa_panelList > .hHd-Xa_panelRow[data-dsh-sidebar-dock-pinned],
-      [data-dsh-sidebar-dock-root][data-dsh-sidebar-dock-has-pinned] .hHd-Xa_panelList > .hHd-Xa_panelEntry[data-dsh-sidebar-dock-pinned] {
-        display: flex !important;
+      .dsh-sidebar-dock-fixeditem {
+        box-sizing: border-box;
+        width: 100%;
+        min-height: 34px;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin: 0;
+        padding: 5px calc(var(--dsh-sidebar-row-padding, 12px) - var(--dsh-sidebar-paint-inset, 3px));
+        border: 0;
+        border-radius: 10px;
+        background: transparent;
+        color: var(--dsw-alias-label-primary, #0f1115);
+        font: inherit;
+        font-size: 13px;
+        font-weight: 450;
+        line-height: 20px;
+        text-align: left;
+        cursor: pointer;
       }
 
-      [data-dsh-sidebar-dock-root][data-dsh-sidebar-dock-has-pinned] .hHd-Xa_panelList > .hHd-Xa_moreAnchor[data-dsh-sidebar-dock-pinned] {
-        display: flex !important;
+      .dsh-sidebar-dock-fixeditem:hover,
+      .dsh-sidebar-dock-fixeditem:focus-visible {
+        background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.06));
+        outline: none;
+      }
+
+      .dsh-sidebar-dock-fixeditem.is-active {
+        background: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.06));
+      }
+
+      .dsh-sidebar-dock-fixedicon {
+        flex: none;
+        width: 18px;
+        height: 18px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        color: var(--dsw-alias-menu-icon, var(--dsw-alias-label-secondary, #61666b));
+      }
+
+      .dsh-sidebar-dock-fixedicon > svg {
+        display: block;
+        flex: none;
+      }
+
+      .dsh-sidebar-dock-fixedlabel {
+        flex: 1 1 auto;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      /* Collapsed rail: show the fixed bar as compact icon-only rows. */
+      [data-dsh-sidebar-dock-railed] .dsh-sidebar-dock-fixeditem {
+        justify-content: center;
+        padding: 5px 0;
+      }
+
+      [data-dsh-sidebar-dock-railed] .dsh-sidebar-dock-fixedlabel {
+        display: none;
       }
 
       /* Hide the original by structure as well: if React replaces the button,
@@ -452,6 +516,19 @@ window.__ModuleLoader__.load({
           }, 'dsh-sidebar-dock: styles');
 
           const t = ctx.locale.bind(NS);
+
+          // --- Compatible with the shell's built-in "置顶" (panel pin) --------
+          // DSH 0.2.2-rc.5 makes the native panel list host-owned: each row can be
+          // unpinned from the sidebar, and `plugins` is always pinned. Because the
+          // native list sits inside the scrollable region (so pinned rows scroll
+          // away with the sessions), the dock hides that list and renders its own
+          // pinned shortcuts in a fixed, non-scrolling bar. The dock's own pin set
+          // (`pinned`, persisted in localStorage) is the single source of truth for
+          // what appears in that bar; it never fights a second visible list, and
+          // `plugins` is treated as always available through the dropdown menu.
+          // Per-panel-id cache of cloned glyph markup, so fixed-bar rows keep
+          // their icon even if the native row disappears.
+          const glyphCache = {};
           let root = null;
           let originalNewSession = null;
           let wrapper = null;
@@ -460,6 +537,7 @@ window.__ModuleLoader__.load({
           let menu = null;
           let moreSub = null;
           let moreToggle = null;
+          let fixedBar = null;
           let open = false;
           let scheduled = false;
           const PIN_KEY = 'dsh-sidebar-dock:pinned';
@@ -487,29 +565,119 @@ window.__ModuleLoader__.load({
             }
           };
 
+          /**
+           * Resolve the effective "shown under New Session" state for a panel.
+           *
+           * The dock owns visibility: only panels the user explicitly pinned are
+           * shown in the fixed bar, and the dock keeps the shell's own pin store
+           * (`unpinned`) in step on every toggle (see createPinButton). We do NOT
+           * treat the shell's "everything pinned by default" state as "shown",
+           * otherwise every panel would appear on first load and the folded-by-
+           * default layout would be lost.
+           */
+          function isPanelShown(id) {
+            return pinned.has(id);
+          }
+
+          /**
+           * Pinned panels live in a dedicated, NON-SCROLLING bar between the New
+           * Session row and the scrollable region, so scrolling the session list
+           * never moves them. We own that bar (`fixedBar`); the host's native
+           * panel list stays hidden.
+           */
+          function ensureFixedBar(scrollRegion) {
+            if (!root || !scrollRegion) return null;
+            if (!fixedBar || !fixedBar.isConnected) {
+              fixedBar = document.createElement('div');
+              fixedBar.className = 'dsh-sidebar-dock-fixedbar';
+              fixedBar.setAttribute('data-dsh-sidebar-dock-fixedbar', '');
+              fixedBar.setAttribute('role', 'list');
+              fixedBar.hidden = true;
+            }
+            if (fixedBar.parentElement !== scrollRegion) {
+              scrollRegion.insertBefore(fixedBar, scrollRegion.firstChild);
+            }
+            return fixedBar;
+          }
+
+          /** Build one fixed-bar row for a panel (glyph + label, opens the panel). */
+          function createFixedRow(entry) {
+            const row = panelRowFor(entry.label);
+            // Cache the glyph the first time we can see the native row; once the
+            // dock unpins a panel the host removes that row from the native list,
+            // so later renders must fall back to the cached markup.
+            if (row) {
+              try { glyphCache[entry.id] = glyphFor(row); } catch {}
+            }
+            const item = document.createElement('button');
+            item.type = 'button';
+            item.className = 'dsh-sidebar-dock-fixeditem';
+            item.setAttribute('role', 'listitem');
+            item.dataset.panelId = entry.id;
+            const active = isActive(row);
+            if (active) {
+              item.setAttribute('aria-current', 'page');
+              item.classList.add('is-active');
+            }
+            const icon = document.createElement('span');
+            icon.className = 'dsh-sidebar-dock-fixedicon';
+            icon.setAttribute('aria-hidden', 'true');
+            icon.innerHTML = glyphCache[entry.id] || glyphFor(row);
+            const label = document.createElement('span');
+            label.className = 'dsh-sidebar-dock-fixedlabel';
+            label.textContent = entry.label;
+            item.append(icon, label);
+            item.addEventListener('click', () => {
+              try {
+                // panelRowFor may return the outer `.hHd-Xa_panelEntry` wrapper
+                // (it appears first in document order); the clickable control is
+                // the inner `button.hHd-Xa_panelRow`. Click that when present.
+                const clickable = row
+                  ? (row.tagName === 'BUTTON' ? row : row.querySelector('button.hHd-Xa_panelRow, button'))
+                  : null;
+                if (clickable && clickable.isConnected) clickable.click();
+                else if (ctx.layout && typeof ctx.layout.selectPanel === 'function') ctx.layout.selectPanel(entry.id);
+              } catch (error) {
+                console.error('[dsh-sidebar-dock] could not open panel:', entry.id, error);
+              }
+            });
+            return item;
+          }
+
+          /** Keep the fixed bar's contents in sync with the current pin state. */
+          function syncFixedBar() {
+            if (!root) return;
+            const scrollRegion = root.querySelector('.hHd-Xa_scrollRegion');
+            const bar = ensureFixedBar(scrollRegion);
+            if (!bar) return;
+            const entries = panelEntries(ctx);
+            // Show every panel the user explicitly pinned — including 插件, which
+            // the dock treats like any other pinnable shortcut (the shell's own
+            // 置顶 also keeps it always available).
+            const shown = entries.filter((entry) => isPanelShown(entry.id));
+            bar.replaceChildren(...shown.map(createFixedRow));
+            bar.hidden = shown.length === 0;
+            root.toggleAttribute('data-dsh-sidebar-dock-has-pinned', shown.length > 0);
+          }
+
               /** Mark host rows so only the user-pinned ones appear under New Session. */
               function applyPinnedRows() {
                 if (!root) return;
                 const rows = Array.from(root.querySelectorAll('.hHd-Xa_panelRow, .hHd-Xa_panelEntry'));
                 const entries = panelEntries(ctx);
-                let any = false;
                 const matched = new Set();
                 for (const entry of entries) {
                   const row = rows.find((candidate) => candidate.getAttribute('aria-haspopup') !== 'menu' && rowLabel(candidate) === entry.label);
                   if (!row) continue;
                   row.setAttribute('data-dsh-sidebar-dock-panel-id', entry.id);
-                  const visible = pinned.has(entry.id);
-                  row.toggleAttribute('data-dsh-sidebar-dock-pinned', visible);
+                  row.toggleAttribute('data-dsh-sidebar-dock-pinned', isPanelShown(entry.id));
                   matched.add(row);
-                  if (visible) any = true;
                 }
                 const moreRow = rows.find((candidate) => candidate.getAttribute('aria-haspopup') === 'menu');
                 const moreAnchor = moreRow && (moreRow.closest('.hHd-Xa_moreAnchor') || moreRow);
                 if (moreRow && moreAnchor) {
-                  const visible = pinned.has(MORE_ID);
                   moreAnchor.toggleAttribute('data-dsh-sidebar-dock-more-row', true);
-                  moreAnchor.toggleAttribute('data-dsh-sidebar-dock-pinned', visible);
-                  if (visible) any = true;
+                  moreAnchor.toggleAttribute('data-dsh-sidebar-dock-pinned', pinned.has(MORE_ID));
                 }
                 for (const row of rows) {
                   if (!matched.has(row) && row !== moreRow && !(moreAnchor && row.closest('.hHd-Xa_moreAnchor') === moreAnchor)) {
@@ -517,7 +685,7 @@ window.__ModuleLoader__.load({
                     row.removeAttribute('data-dsh-sidebar-dock-pinned');
                   }
                 }
-                root.toggleAttribute('data-dsh-sidebar-dock-has-pinned', any);
+                syncFixedBar();
               }
 
           function closeMenu() {
@@ -556,7 +724,7 @@ window.__ModuleLoader__.load({
             pin.setAttribute('role', 'menuitemcheckbox');
             pin.innerHTML = PIN_GLYPH;
             const sync = () => {
-              const on = pinned.has(id);
+              const on = isPanelShown(id);
               pin.classList.toggle('is-pinned', on);
               pin.setAttribute('aria-checked', String(on));
               pin.setAttribute('aria-label', tr(on ? 'pinOff' : 'pinOn'));
@@ -566,8 +734,9 @@ window.__ModuleLoader__.load({
             pin.addEventListener('click', (event) => {
               event.preventDefault();
               event.stopPropagation();
-              if (pinned.has(id)) pinned.delete(id);
-              else pinned.add(id);
+              const next = !isPanelShown(id);
+              if (next) pinned.add(id);
+              else pinned.delete(id);
               savePinned();
               sync();
               applyPinnedRows();
@@ -904,7 +1073,8 @@ window.__ModuleLoader__.load({
             if (resizeObserver) { resizeObserver.disconnect(); resizeObserver = null; }
             if (wrapper) wrapper.remove();
             if (menu) menu.remove();
-            wrapper = null; clone = null; trigger = null; menu = null; moreSub = null; moreToggle = null;
+            if (fixedBar) fixedBar.remove();
+            wrapper = null; clone = null; trigger = null; menu = null; moreSub = null; moreToggle = null; fixedBar = null;
             lastButtonSignature = '';
             if (root) {
               root.removeAttribute('data-dsh-sidebar-dock-root');
